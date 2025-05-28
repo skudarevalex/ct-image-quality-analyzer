@@ -1,250 +1,436 @@
-import pydicom
+#!/usr/bin/env python3
+"""
+Скрипт отладки для анализа MTF по проволоке в Physics Layer фантома Philips
+Помогает проверить правильность детекции проволоки и расчета MTF
+"""
+
+import sys
 import numpy as np
 import matplotlib.pyplot as plt
-from scipy.ndimage import gaussian_filter1d
-import os
-import sys
+from pathlib import Path
+import pydicom
+from scipy import ndimage, optimize
+from skimage import filters, feature
+import argparse
 
-def find_wire_center(image, roi):
-    """
-    Находит точные координаты центра проволоки внутри ROI
-    """
-    x, y, w, h = roi
-    roi_data = image[y:y+h, x:x+w]
-    
-    # Находим минимум (для светлой проволоки на темном фоне)
-    # или максимум (для темной проволоки на светлом фоне)
-    is_dark_wire = np.mean(roi_data) < np.mean(image)
-    
-    if is_dark_wire:
-        # Темная проволока на светлом фоне
-        y_center, x_center = np.unravel_index(np.argmin(roi_data), roi_data.shape)
-    else:
-        # Светлая проволока на темном фоне
-        y_center, x_center = np.unravel_index(np.argmax(roi_data), roi_data.shape)
-    
-    # Возвращаем глобальные координаты центра проволоки
-    return x + x_center, y + y_center
+# Добавляем путь к модулям проекта
+sys.path.append(str(Path(__file__).parent.parent / "src"))
 
-def extract_profiles(image, wire_center, size=20):
-    """
-    Извлекает горизонтальный и вертикальный профили через центр проволоки
-    """
-    x_center, y_center = wire_center
-    
-    # Горизонтальный профиль (через строку)
-    x_start = max(0, x_center - size)
-    x_end = min(image.shape[1], x_center + size + 1)
-    horizontal_profile = image[y_center, x_start:x_end]
-    
-    # Вертикальный профиль (через столбец)
-    y_start = max(0, y_center - size)
-    y_end = min(image.shape[0], y_center + size + 1)
-    vertical_profile = image[y_start:y_end, x_center]
-    
-    # Координаты по x для построения графиков
-    x_coords_h = np.arange(x_start, x_end) - x_center
-    x_coords_v = np.arange(y_start, y_end) - y_center
-    
-    return horizontal_profile, vertical_profile, x_coords_h, x_coords_v
+try:
+    from data.loaders import DicomLoader
+    from metrics.transfer import calculate_mtf_wire
+except ImportError:
+    print("Ошибка импорта модулей. Убедитесь, что проект установлен: pip install -e .")
+    print("Если модуль transfer не существует, будет использована упрощенная версия MTF.")
 
-def calculate_mtf_from_profile(profile, x_coords, pixel_size_mm=0.5):
+def find_wire_in_image(image, min_wire_length=50, threshold_factor=0.7):
     """
-    Рассчитывает MTF по профилю проволоки через преобразование Фурье
+    Автоматический поиск проволоки в Physics Layer
     """
-    # Вычитаем базовую линию (среднее значение крайних точек)
-    baseline = (profile[0] + profile[-1]) / 2
-    corrected_profile = profile - baseline
+    print("=== ПОИСК ПРОВОЛОКИ В ИЗОБРАЖЕНИИ ===")
     
-    # Применяем преобразование Фурье
-    fft_result = np.abs(np.fft.fft(corrected_profile))
+    # Создание бинарной маски для высококонтрастных объектов
+    # Проволока должна быть очень яркой (металл)
+    threshold = np.mean(image) + threshold_factor * np.std(image)
+    binary_mask = image > threshold
     
-    # Нормализуем результат
-    fft_result = fft_result / fft_result[0]
+    print(f"Порог детекции: {threshold:.1f} HU")
+    print(f"Пикселей выше порога: {np.sum(binary_mask)}")
     
-    # Рассчитываем частоты
-    n = len(profile)
-    d = pixel_size_mm  # Размер пикселя в мм
-    freq = np.fft.fftfreq(n, d)
+    # Морфологические операции для очистки маски
+    from scipy.ndimage import binary_erosion, binary_dilation
+    cleaned_mask = binary_erosion(binary_mask, iterations=1)
+    cleaned_mask = binary_dilation(cleaned_mask, iterations=2)
     
-    # Берем только положительные частоты до nyquist
-    nyquist_index = n // 2
-    mtf = fft_result[:nyquist_index]
-    freq = freq[:nyquist_index]
+    # Поиск связанных компонентов
+    labeled, num_features = ndimage.label(cleaned_mask)
     
-    # Преобразуем в line pairs / cm
-    spatial_freq = freq * 10  # переводим из 1/мм в пары линий/см
+    print(f"Найдено объектов: {num_features}")
     
-    return mtf, spatial_freq
+    # Анализ каждого объекта для поиска проволоки
+    wire_candidates = []
+    
+    for i in range(1, num_features + 1):
+        obj_mask = labeled == i
+        obj_props = analyze_object_properties(obj_mask)
+        
+        # Проволока должна быть длинной и тонкой
+        if (obj_props['length'] > min_wire_length and 
+            obj_props['aspect_ratio'] > 5):
+            wire_candidates.append({
+                'label': i,
+                'mask': obj_mask,
+                'properties': obj_props
+            })
+    
+    print(f"Найдено кандидатов на проволоку: {len(wire_candidates)}")
+    
+    return wire_candidates, binary_mask, labeled
 
-def find_mtf_values(mtf, spatial_freq):
+def analyze_object_properties(mask):
     """
-    Находит значения частот, на которых MTF равна 50% и 10%
+    Анализ свойств объекта (длина, ширина, ориентация)
     """
-    # Интерполяция для нахождения более точных значений
-    from scipy.interpolate import interp1d
+    # Находим координаты всех пикселей объекта
+    coords = np.where(mask)
+    y_coords, x_coords = coords
     
-    # Проверяем, что MTF убывает к концу (отсекаем потенциальный шум)
-    valid_idx = np.argwhere(mtf < 0.1)[0][0] if np.any(mtf < 0.1) else len(mtf) - 1
-    mtf_valid = mtf[:valid_idx]
-    freq_valid = spatial_freq[:valid_idx]
+    if len(x_coords) == 0:
+        return {'length': 0, 'width': 0, 'aspect_ratio': 0, 'angle': 0}
     
-    if len(mtf_valid) < 3:
+    # Расчет основных параметров через PCA
+    points = np.column_stack([x_coords, y_coords])
+    mean_point = np.mean(points, axis=0)
+    centered_points = points - mean_point
+    
+    # Вычисление ковариационной матрицы
+    cov_matrix = np.cov(centered_points.T)
+    eigenvals, eigenvecs = np.linalg.eig(cov_matrix)
+    
+    # Сортировка по убыванию собственных значений
+    sorted_indices = np.argsort(eigenvals)[::-1]
+    eigenvals = eigenvals[sorted_indices]
+    eigenvecs = eigenvecs[:, sorted_indices]
+    
+    # Длина и ширина объекта
+    length = 2 * np.sqrt(eigenvals[0])
+    width = 2 * np.sqrt(eigenvals[1]) if eigenvals[1] > 0 else 1
+    
+    # Соотношение сторон
+    aspect_ratio = length / width if width > 0 else 0
+    
+    # Угол ориентации главной оси
+    angle = np.arctan2(eigenvecs[1, 0], eigenvecs[0, 0]) * 180 / np.pi
+    
+    return {
+        'length': length,
+        'width': width,
+        'aspect_ratio': aspect_ratio,
+        'angle': angle,
+        'center': mean_point,
+        'num_pixels': len(x_coords)
+    }
+
+def extract_wire_profile(image, wire_mask, profile_width=10):
+    """
+    Извлечение профиля сигнала через проволоку
+    """
+    # Находим центральную линию проволоки
+    wire_coords = np.where(wire_mask)
+    y_coords, x_coords = wire_coords
+    
+    if len(x_coords) == 0:
         return None, None
     
-    # Интерполяция
-    interp_func = interp1d(mtf_valid[::-1], freq_valid[::-1], bounds_error=False, fill_value="extrapolate")
+    # Определяем направление проволоки
+    props = analyze_object_properties(wire_mask)
+    angle = props['angle']
+    center = props['center']
     
-    # Находим частоты при MTF=50% и MTF=10%
-    mtf50_freq = float(interp_func(0.5))
-    mtf10_freq = float(interp_func(0.1))
+    # Создаем профиль перпендикулярно проволоке
+    perp_angle = angle + 90
+    perp_angle_rad = np.radians(perp_angle)
     
-    return mtf50_freq, mtf10_freq
+    # Определяем линию для профиля
+    profile_length = profile_width * 2
+    profile_points = []
+    profile_values = []
+    
+    for i in range(-profile_length//2, profile_length//2):
+        x = int(center[0] + i * np.cos(perp_angle_rad))
+        y = int(center[1] + i * np.sin(perp_angle_rad))
+        
+        if 0 <= x < image.shape[1] and 0 <= y < image.shape[0]:
+            profile_points.append([x, y])
+            profile_values.append(image[y, x])
+    
+    return np.array(profile_points), np.array(profile_values)
+
+def calculate_simple_mtf(profile, pixel_size=0.488):
+    """
+    Упрощенный расчет MTF из профиля проволоки
+    """
+    if len(profile) < 10:
+        return None, None, None
+    
+    # Сглаживание профиля
+    from scipy.ndimage import gaussian_filter1d
+    smoothed_profile = gaussian_filter1d(profile, sigma=0.5)
+    
+    # Поиск края (максимальный градиент)
+    gradient = np.gradient(smoothed_profile)
+    edge_position = np.argmax(np.abs(gradient))
+    
+    # Извлечение ESF (Edge Spread Function) вокруг края
+    window_size = min(20, len(profile) // 2)
+    start_idx = max(0, edge_position - window_size)
+    end_idx = min(len(profile), edge_position + window_size)
+    
+    esf = smoothed_profile[start_idx:end_idx]
+    
+    if len(esf) < 10:
+        return None, None, None
+    
+    # Нормализация ESF
+    esf_norm = (esf - np.min(esf)) / (np.max(esf) - np.min(esf))
+    
+    # Расчет LSF (Line Spread Function) как производной ESF
+    lsf = -np.gradient(esf_norm)
+    
+    # Расчет MTF как БПФ от LSF
+    lsf_padded = np.pad(lsf, (0, max(0, 512 - len(lsf))), mode='constant')
+    mtf_raw = np.abs(np.fft.fft(lsf_padded))
+    mtf_raw = mtf_raw[:len(mtf_raw)//2]  # Берем только положительные частоты
+    
+    # Нормализация MTF
+    mtf = mtf_raw / mtf_raw[0] if mtf_raw[0] > 0 else mtf_raw
+    
+    # Создание массива частот
+    frequencies = np.fft.fftfreq(len(lsf_padded), d=pixel_size)[:len(mtf)]
+    frequencies = frequencies * 10  # Конвертация в lp/cm
+    
+    return frequencies, mtf, esf_norm
+
+def analyze_wire_mtf(image_path, output_dir="debug_mtf"):
+    """
+    Полный анализ MTF по проволоке
+    """
+    output_path = Path(output_dir)
+    output_path.mkdir(parents=True, exist_ok=True)
+    
+    # Загрузка изображения
+    loader = DicomLoader()
+    result = loader.load_dicom_image(image_path)
+    
+    if result is None:
+        print(f"Ошибка загрузки DICOM файла: {image_path}")
+        return None
+    
+    image, metadata = result
+    
+    # Получение размера пикселя
+    pixel_spacing = metadata.get('PixelSpacing', None)
+    if pixel_spacing:
+        pixel_size = float(pixel_spacing[0])
+    else:
+        pixel_size = 0.488  # Значение по умолчанию
+    
+    print(f"Размер пикселя: {pixel_size:.4f} мм")
+    print(f"Размер изображения: {image.shape}")
+    
+    # Поиск проволоки
+    wire_candidates, binary_mask, labeled = find_wire_in_image(image)
+    
+    if not wire_candidates:
+        print("ОШИБКА: Проволока не найдена!")
+        print("Проверьте:")
+        print("1. Правильно ли выбран Physics Layer")
+        print("2. Достаточен ли контраст проволоки")
+        print("3. Правильная ли ориентация проволоки (перпендикулярно срезам)")
+        return None
+    
+    # Выбираем лучшего кандидата (самый длинный)
+    best_wire = max(wire_candidates, key=lambda x: x['properties']['length'])
+    
+    print(f"\n=== СВОЙСТВА НАЙДЕННОЙ ПРОВОЛОКИ ===")
+    props = best_wire['properties']
+    print(f"Длина: {props['length']:.1f} пикселей ({props['length']*pixel_size:.1f} мм)")
+    print(f"Ширина: {props['width']:.1f} пикселей ({props['width']*pixel_size:.1f} мм)")
+    print(f"Соотношение сторон: {props['aspect_ratio']:.1f}")
+    print(f"Угол ориентации: {props['angle']:.1f}°")
+    print(f"Количество пикселей: {props['num_pixels']}")
+    
+    # Извлечение профиля
+    profile_points, profile_values = extract_wire_profile(image, best_wire['mask'])
+    
+    if profile_values is None or len(profile_values) < 10:
+        print("ОШИБКА: Не удалось извлечь профиль проволоки")
+        return None
+    
+    # Расчет MTF
+    frequencies, mtf, esf = calculate_simple_mtf(profile_values, pixel_size)
+    
+    if mtf is None:
+        print("ОШИБКА: Не удалось рассчитать MTF")
+        return None
+    
+    # Расчет MTF50 и MTF10
+    mtf50_idx = np.where(mtf <= 0.5)[0]
+    mtf10_idx = np.where(mtf <= 0.1)[0]
+    
+    mtf50 = frequencies[mtf50_idx[0]] if len(mtf50_idx) > 0 else None
+    mtf10 = frequencies[mtf10_idx[0]] if len(mtf10_idx) > 0 else None
+    
+    print(f"\n=== РЕЗУЛЬТАТЫ MTF ===")
+    if mtf50:
+        print(f"MTF50: {mtf50:.2f} lp/cm")
+    if mtf10:
+        print(f"MTF10: {mtf10:.2f} lp/cm")
+    
+    # Создание визуализации
+    create_mtf_visualization(image, best_wire['mask'], binary_mask, 
+                           profile_points, profile_values, 
+                           frequencies, mtf, esf, output_path)
+    
+    # Сравнение с референсными значениями Philips
+    compare_with_reference(mtf50, mtf10)
+    
+    return {
+        'mtf50': mtf50,
+        'mtf10': mtf10,
+        'frequencies': frequencies,
+        'mtf': mtf,
+        'wire_properties': props
+    }
+
+def create_mtf_visualization(image, wire_mask, binary_mask, profile_points, 
+                           profile_values, frequencies, mtf, esf, output_path):
+    """
+    Создание визуализации анализа MTF
+    """
+    fig, axes = plt.subplots(2, 3, figsize=(18, 12))
+    
+    # 1. Исходное изображение с найденной проволокой
+    axes[0,0].imshow(image, cmap='gray')
+    axes[0,0].contour(wire_mask, colors='red', linewidths=2)
+    axes[0,0].set_title('Исходное изображение\nс найденной проволокой (красный контур)')
+    axes[0,0].grid(True, alpha=0.3)
+    
+    # 2. Бинарная маска
+    axes[0,1].imshow(binary_mask, cmap='gray')
+    axes[0,1].set_title('Бинарная маска\n(детекция высококонтрастных объектов)')
+    
+    # 3. Профиль через проволоку
+    if profile_points is not None and len(profile_points) > 0:
+        axes[0,0].plot(profile_points[:, 0], profile_points[:, 1], 
+                      'b-', linewidth=2, label='Линия профиля')
+        axes[0,0].legend()
+    
+    axes[0,2].plot(profile_values, 'b-', linewidth=2)
+    axes[0,2].set_title('Профиль сигнала\nчерез проволоку')
+    axes[0,2].set_xlabel('Позиция (пиксели)')
+    axes[0,2].set_ylabel('HU значения')
+    axes[0,2].grid(True, alpha=0.3)
+    
+    # 4. ESF (Edge Spread Function)
+    axes[1,0].plot(esf, 'g-', linewidth=2)
+    axes[1,0].set_title('ESF (Edge Spread Function)')
+    axes[1,0].set_xlabel('Позиция')
+    axes[1,0].set_ylabel('Нормализованная интенсивность')
+    axes[1,0].grid(True, alpha=0.3)
+    
+    # 5. MTF кривая
+    axes[1,1].plot(frequencies, mtf, 'r-', linewidth=2)
+    axes[1,1].axhline(y=0.5, color='k', linestyle='--', alpha=0.7, label='MTF50')
+    axes[1,1].axhline(y=0.1, color='k', linestyle=':', alpha=0.7, label='MTF10')
+    axes[1,1].set_title('MTF (Modulation Transfer Function)')
+    axes[1,1].set_xlabel('Пространственная частота (lp/cm)')
+    axes[1,1].set_ylabel('MTF')
+    axes[1,1].set_xlim(0, min(10, np.max(frequencies)))
+    axes[1,1].set_ylim(0, 1)
+    axes[1,1].legend()
+    axes[1,1].grid(True, alpha=0.3)
+    
+    # 6. Сводная информация
+    axes[1,2].axis('off')
+    info_text = f"""
+    РЕЗУЛЬТАТЫ АНАЛИЗА MTF:
+    
+    Размер пикселя: {float(np.mean([float(x) for x in [0.488]])):.4f} мм
+    
+    Свойства проволоки:
+    • Длина: {analyze_object_properties(wire_mask)['length']:.1f} пикс
+    • Соотношение сторон: {analyze_object_properties(wire_mask)['aspect_ratio']:.1f}
+    
+    Результаты MTF:
+    • MTF50: {np.where(mtf <= 0.5)[0][0] if len(np.where(mtf <= 0.5)[0]) > 0 else 'N/A'} lp/cm
+    • MTF10: {np.where(mtf <= 0.1)[0][0] if len(np.where(mtf <= 0.1)[0]) > 0 else 'N/A'} lp/cm
+    
+    Рекомендации:
+    • Проволока найдена успешно
+    • Проверьте визуальное качество
+    • Убедитесь в перпендикулярности
+      проволоки к плоскости среза
+    """
+    axes[1,2].text(0.1, 0.9, info_text, transform=axes[1,2].transAxes, 
+                   fontsize=10, verticalalignment='top', fontfamily='monospace')
+    
+    plt.tight_layout()
+    plt.savefig(output_path / 'mtf_analysis.png', dpi=300, bbox_inches='tight')
+    print(f"Визуализация MTF сохранена: {output_path / 'mtf_analysis.png'}")
+
+def compare_with_reference(mtf50, mtf10):
+    """
+    Сравнение с референсными значениями Philips
+    """
+    print(f"\n=== СРАВНЕНИЕ С РЕФЕРЕНСНЫМИ ЗНАЧЕНИЯМИ PHILIPS ===")
+    
+    # Референсные значения для Head Phantom при FOV 50
+    ref_mtf50_min = 2.72
+    ref_mtf50_max = 3.68
+    ref_mtf10_min = 4.67
+    ref_mtf10_max = 6.32
+    
+    if mtf50:
+        print(f"MTF50: {mtf50:.2f} lp/cm")
+        print(f"Референс MTF50: {ref_mtf50_min:.2f} - {ref_mtf50_max:.2f} lp/cm")
+        if ref_mtf50_min <= mtf50 <= ref_mtf50_max:
+            print("✅ MTF50 в пределах референсных значений")
+        else:
+            print("❌ MTF50 вне референсных значений")
+    
+    if mtf10:
+        print(f"MTF10: {mtf10:.2f} lp/cm")
+        print(f"Референс MTF10: {ref_mtf10_min:.2f} - {ref_mtf10_max:.2f} lp/cm")
+        if ref_mtf10_min <= mtf10 <= ref_mtf10_max:
+            print("✅ MTF10 в пределах референсных значений")
+        else:
+            print("❌ MTF10 вне референсных значений")
+
+def suggest_wire_roi(image, wire_candidates):
+    """
+    Предлагает координаты ROI для проволоки
+    """
+    if not wire_candidates:
+        return None
+    
+    best_wire = max(wire_candidates, key=lambda x: x['properties']['length'])
+    props = best_wire['properties']
+    center = props['center']
+    
+    # ROI должен быть достаточно большим, чтобы захватить проволоку
+    roi_size = 40
+    roi_x = int(center[0] - roi_size//2)
+    roi_y = int(center[1] - roi_size//2)
+    
+    wire_roi = (roi_x, roi_y, roi_size, roi_size)
+    
+    print(f"\n=== ПРЕДЛАГАЕМЫЙ ROI ДЛЯ ПРОВОЛОКИ ===")
+    print(f"Wire ROI: {wire_roi} (x,y,w,h)")
+    
+    return wire_roi
 
 def main():
-    """
-    Анализ Physics Layer для определения MTF по проволоке
-    """
-    # Параметры по умолчанию
-    wire_roi = [250, 250, 20, 20]  # [x, y, width, height]
-    pixel_size_mm = 0.5
+    parser = argparse.ArgumentParser(description="Анализ MTF по проволоке в Physics Layer")
+    parser.add_argument("--input", "-i", required=True,
+                       help="Путь к DICOM файлу Physics Layer")
+    parser.add_argument("--output", "-o", default="debug_mtf",
+                       help="Папка для сохранения результатов")
     
-    # Проверяем переданные аргументы
-    if len(sys.argv) > 1:
-        dicom_path = sys.argv[1]
-        if len(sys.argv) > 2:
-            try:
-                roi_params = sys.argv[2].split(',')
-                wire_roi = [int(param) for param in roi_params]
-            except:
-                print("Ошибка в формате ROI. Используются значения по умолчанию.")
-        if len(sys.argv) > 3:
-            try:
-                pixel_size_mm = float(sys.argv[3])
-            except:
-                print("Ошибка в формате размера пикселя. Используется значение по умолчанию.")
+    args = parser.parse_args()
+    
+    if not Path(args.input).exists():
+        print(f"Файл не найден: {args.input}")
+        return
+    
+    # Запуск анализа
+    result = analyze_wire_mtf(args.input, args.output)
+    
+    if result:
+        print(f"\n✅ Анализ MTF завершен успешно!")
+        print(f"Результаты сохранены в: {args.output}")
     else:
-        # Ищем DICOM файлы Physics Layer
-        dicom_path = None
-        search_paths = [
-            "data/raw/phantoms/physics_layer",
-            "data/raw/phantoms/reference/physics_layer"
-        ]
-        
-        for path in search_paths:
-            if os.path.exists(path):
-                for root, dirs, files in os.walk(path):
-                    for file in files:
-                        if file.endswith('.dcm'):
-                            dicom_path = os.path.join(root, file)
-                            break
-                    if dicom_path:
-                        break
-            if dicom_path:
-                break
-        
-        if not dicom_path:
-            print("DICOM файлы Physics Layer не найдены. Укажите путь к DICOM файлу.")
-            return
-    
-    try:
-        # Загрузка DICOM файла
-        ds = pydicom.dcmread(dicom_path)
-        image = ds.pixel_array
-        
-        # Если есть информация о размере пикселя, используем её
-        if hasattr(ds, 'PixelSpacing'):
-            pixel_size_mm = float(ds.PixelSpacing[0])
-            print(f"Обнаружен размер пикселя: {pixel_size_mm} мм")
-        
-        # Визуализация изображения с ROI проволоки
-        plt.figure(figsize=(10, 8))
-        plt.imshow(image, cmap='gray')
-        plt.title('Physics Layer с ROI проволоки')
-        
-        # Отмечаем ROI
-        x, y, w, h = wire_roi
-        rect = plt.Rectangle((x, y), w, h, linewidth=2, edgecolor='r', facecolor='none')
-        plt.gca().add_patch(rect)
-        
-        # Находим центр проволоки
-        wire_center = find_wire_center(image, wire_roi)
-        plt.plot(wire_center[0], wire_center[1], 'ro', markersize=5)
-        
-        # Создаем директорию для сохранения результатов
-        output_dir = "data/debug"
-        os.makedirs(output_dir, exist_ok=True)
-        
-        # Сохраняем изображение с ROI
-        roi_image_path = os.path.join(output_dir, "debug_wire_roi.png")
-        plt.savefig(roi_image_path)
-        print(f"Изображение с ROI проволоки сохранено в {roi_image_path}")
-        
-        # Извлекаем профили и визуализируем их
-        h_profile, v_profile, x_h, x_v = extract_profiles(image, wire_center)
-        
-        plt.figure(figsize=(12, 5))
-        plt.subplot(1, 2, 1)
-        plt.plot(x_h, h_profile)
-        plt.title('Горизонтальный профиль')
-        plt.grid(True)
-        
-        plt.subplot(1, 2, 2)
-        plt.plot(x_v, v_profile)
-        plt.title('Вертикальный профиль')
-        plt.grid(True)
-        
-        # Сохраняем профили
-        profiles_path = os.path.join(output_dir, "debug_wire_profiles.png")
-        plt.savefig(profiles_path)
-        print(f"Профили проволоки сохранены в {profiles_path}")
-        
-        # Рассчитываем MTF для обоих профилей
-        mtf_h, freq_h = calculate_mtf_from_profile(h_profile, x_h, pixel_size_mm)
-        mtf_v, freq_v = calculate_mtf_from_profile(v_profile, x_v, pixel_size_mm)
-        
-        # Находим MTF50 и MTF10
-        mtf50_h, mtf10_h = find_mtf_values(mtf_h, freq_h)
-        mtf50_v, mtf10_v = find_mtf_values(mtf_v, freq_v)
-        
-        # Визуализируем MTF
-        plt.figure(figsize=(10, 6))
-        plt.plot(freq_h, mtf_h, 'b-', label='Горизонтальный профиль')
-        plt.plot(freq_v, mtf_v, 'r-', label='Вертикальный профиль')
-        
-        # Отмечаем MTF50 и MTF10
-        if mtf50_h and mtf10_h:
-            plt.axhline(y=0.5, color='gray', linestyle='--', alpha=0.7)
-            plt.axhline(y=0.1, color='gray', linestyle='--', alpha=0.7)
-            plt.text(freq_h[-1]*0.8, 0.55, f'MTF50 = {mtf50_h:.2f} lp/cm', color='blue')
-            plt.text(freq_h[-1]*0.8, 0.15, f'MTF10 = {mtf10_h:.2f} lp/cm', color='blue')
-        
-        plt.grid(True)
-        plt.xlabel('Пространственная частота (пар линий/см)')
-        plt.ylabel('MTF')
-        plt.title('Функция передачи модуляции (MTF)')
-        plt.legend()
-        plt.ylim(0, 1.05)
-        
-        # Сохраняем MTF
-        mtf_path = os.path.join(output_dir, "debug_wire_mtf.png")
-        plt.savefig(mtf_path)
-        print(f"График MTF сохранен в {mtf_path}")
-        
-        # Выводим результаты
-        print("\n=== Результаты анализа MTF ===")
-        print(f"MTF50 (горизонтальный профиль): {mtf50_h:.2f} lp/cm")
-        print(f"MTF10 (горизонтальный профиль): {mtf10_h:.2f} lp/cm")
-        print(f"MTF50 (вертикальный профиль): {mtf50_v:.2f} lp/cm")
-        print(f"MTF10 (вертикальный профиль): {mtf10_v:.2f} lp/cm")
-        
-        # Референсные значения из документации
-        print("\nРеференсные значения из документации Philips (для Head, 120 kV, FOV 50):")
-        print("MTF50: 2.72-3.68 lp/cm")
-        print("MTF10: 4.67-6.32 lp/cm")
-        
-    except Exception as e:
-        print(f"Ошибка при анализе файла: {e}")
+        print(f"\n❌ Анализ MTF не удался. Проверьте исходные данные.")
 
 if __name__ == "__main__":
     main()

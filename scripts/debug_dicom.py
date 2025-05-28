@@ -1,113 +1,267 @@
-import pydicom
-import os
-import matplotlib.pyplot as plt
-import numpy as np
+#!/usr/bin/env python3
+"""
+Скрипт отладки для анализа DICOM файлов фантома Philips
+Помогает определить правильные координаты ROI и размер пикселя
+"""
+
 import sys
+import numpy as np
+import matplotlib.pyplot as plt
+from pathlib import Path
+import pydicom
+from scipy import ndimage
+import argparse
+
+# Добавляем путь к модулям проекта
+sys.path.append(str(Path(__file__).parent.parent / "src"))
+
+try:
+    from data.loaders import DicomLoader
+except ImportError:
+    print("Ошибка импорта модулей. Убедитесь, что проект установлен: pip install -e .")
+    sys.exit(1)
+
+def analyze_phantom_structure(image_path, output_dir="debug_output"):
+    """
+    Анализирует структуру фантома Philips и предлагает оптимальные ROI координаты
+    """
+    output_path = Path(output_dir)
+    output_path.mkdir(parents=True, exist_ok=True)
+    
+    # Загрузка DICOM изображения
+    loader = DicomLoader()
+    result = loader.load_dicom_image(image_path)
+    
+    if result is None:
+        print(f"Ошибка загрузки DICOM файла: {image_path}")
+        return None
+    
+    image, metadata = result
+    
+    print("=== АНАЛИЗ DICOM МЕТАДАННЫХ ===")
+    print(f"Размер изображения: {image.shape}")
+    
+    # Извлечение pixel spacing
+    pixel_spacing = metadata.get('PixelSpacing', None)
+    if pixel_spacing:
+        pixel_size = float(pixel_spacing[0])  # Предполагаем квадратные пиксели
+        print(f"Pixel Spacing: {pixel_spacing}")
+        print(f"Размер пикселя: {pixel_size:.4f} мм")
+    else:
+        pixel_size = 0.488  # Значение по умолчанию для Philips Head Phantom
+        print(f"Pixel Spacing не найден, используется значение по умолчанию: {pixel_size} мм")
+    
+    # Анализ статистики изображения
+    print(f"\n=== СТАТИСТИКА ИЗОБРАЖЕНИЯ ===")
+    print(f"Минимальное значение HU: {np.min(image):.1f}")
+    print(f"Максимальное значение HU: {np.max(image):.1f}")
+    print(f"Среднее значение HU: {np.mean(image):.1f}")
+    print(f"Стандартное отклонение HU: {np.std(image):.1f}")
+    
+    # Анализ структуры фантома
+    analyze_phantom_regions(image, pixel_size, output_path)
+    
+    return {
+        'image': image,
+        'metadata': metadata,
+        'pixel_size': pixel_size,
+        'image_path': image_path
+    }
+
+def analyze_phantom_regions(image, pixel_size, output_path):
+    """
+    Анализирует регионы фантома и предлагает координаты ROI
+    """
+    print(f"\n=== АНАЛИЗ РЕГИОНОВ ФАНТОМА ===")
+    
+    # Создание карты изображения с контурами
+    fig, axes = plt.subplots(2, 2, figsize=(15, 12))
+    
+    # 1. Исходное изображение
+    im1 = axes[0,0].imshow(image, cmap='gray', vmin=-50, vmax=150)
+    axes[0,0].set_title('Исходное изображение фантома')
+    axes[0,0].grid(True, alpha=0.3)
+    plt.colorbar(im1, ax=axes[0,0])
+    
+    # 2. Гистограмма HU значений
+    axes[0,1].hist(image.flatten(), bins=100, alpha=0.7)
+    axes[0,1].set_xlabel('HU значения')
+    axes[0,1].set_ylabel('Количество пикселей')
+    axes[0,1].set_title('Гистограмма HU значений')
+    axes[0,1].grid(True, alpha=0.3)
+    
+    # 3. Детекция областей различной плотности
+    # Поиск вставок LEXAN/Acrylic (яркие области ~120 HU)
+    lexan_mask = (image > 80) & (image < 160)
+    lexan_regions = ndimage.label(lexan_mask)[0]
+    
+    # Поиск водных областей (~0 HU)
+    water_mask = (image > -20) & (image < 20)
+    water_regions = ndimage.label(water_mask)[0]
+    
+    # Визуализация масок
+    combined_mask = np.zeros_like(image)
+    combined_mask[lexan_mask] = 1  # LEXAN - красный
+    combined_mask[water_mask] = 0.5  # Вода - зеленый
+    
+    im3 = axes[1,0].imshow(combined_mask, cmap='RdYlGn', alpha=0.7)
+    axes[1,0].imshow(image, cmap='gray', alpha=0.3, vmin=-50, vmax=150)
+    axes[1,0].set_title('Детекция областей\n(Красный=LEXAN, Зеленый=Вода)')
+    plt.colorbar(im3, ax=axes[1,0])
+    
+    # 4. Предложение ROI координат
+    suggest_roi_coordinates(image, axes[1,1], pixel_size)
+    
+    plt.tight_layout()
+    plt.savefig(output_path / 'phantom_analysis.png', dpi=300, bbox_inches='tight')
+    print(f"Анализ сохранен в: {output_path / 'phantom_analysis.png'}")
+    
+    # Анализ центра масс для вставок
+    analyze_inserts(image, pixel_size)
+
+def suggest_roi_coordinates(image, ax, pixel_size):
+    """
+    Предлагает оптимальные координаты ROI на основе анализа изображения
+    """
+    h, w = image.shape
+    
+    # Поиск центра фантома
+    # Создаем маску для фантома (исключаем воздух)
+    phantom_mask = image > -500
+    
+    # Находим центр масс фантома
+    center_y, center_x = ndimage.center_of_mass(phantom_mask)
+    
+    # Предлагаемые ROI
+    roi_size = 30  # размер ROI в пикселях
+    
+    # ROI для сигнала (LEXAN вставка)
+    signal_x = int(center_x + 60)  # Смещение для вставки
+    signal_y = int(center_y)
+    signal_roi = (signal_x, signal_y, roi_size, roi_size)
+    
+    # ROI для фона (вода)
+    background_x = int(center_x - 60)
+    background_y = int(center_y)
+    background_roi = (background_x, background_y, roi_size, roi_size)
+    
+    # ROI для метрик (большая область)
+    metrics_size = 150
+    metrics_x = int(center_x - metrics_size//2)
+    metrics_y = int(center_y - metrics_size//2)
+    metrics_roi = (metrics_x, metrics_y, metrics_size, metrics_size)
+    
+    # Визуализация предлагаемых ROI
+    ax.imshow(image, cmap='gray', vmin=-50, vmax=150)
+    
+    # Рисуем ROI
+    from matplotlib.patches import Rectangle
+    
+    # Signal ROI - красный
+    signal_rect = Rectangle((signal_x, signal_y), roi_size, roi_size, 
+                           linewidth=2, edgecolor='red', facecolor='none', label='Signal ROI')
+    ax.add_patch(signal_rect)
+    
+    # Background ROI - синий
+    bg_rect = Rectangle((background_x, background_y), roi_size, roi_size, 
+                       linewidth=2, edgecolor='blue', facecolor='none', label='Background ROI')
+    ax.add_patch(bg_rect)
+    
+    # Metrics ROI - зеленый
+    metrics_rect = Rectangle((metrics_x, metrics_y), metrics_size, metrics_size, 
+                            linewidth=2, edgecolor='green', facecolor='none', label='Metrics ROI')
+    ax.add_patch(metrics_rect)
+    
+    ax.set_title('Предлагаемые ROI координаты')
+    ax.legend()
+    ax.grid(True, alpha=0.3)
+    
+    # Выводим координаты
+    print(f"\n=== ПРЕДЛАГАЕМЫЕ ROI КООРДИНАТЫ ===")
+    print(f"Signal ROI (LEXAN): {signal_roi} (x,y,w,h)")
+    print(f"Background ROI (вода): {background_roi} (x,y,w,h)")
+    print(f"Metrics ROI (большая область): {metrics_roi} (x,y,w,h)")
+    
+    # Анализ значений в ROI
+    signal_values = image[signal_y:signal_y+roi_size, signal_x:signal_x+roi_size]
+    bg_values = image[background_y:background_y+roi_size, background_x:background_x+roi_size]
+    
+    print(f"\nСтатистика Signal ROI:")
+    print(f"  Среднее HU: {np.mean(signal_values):.1f}")
+    print(f"  Стд. откл.: {np.std(signal_values):.1f}")
+    
+    print(f"\nСтатистика Background ROI:")
+    print(f"  Среднее HU: {np.mean(bg_values):.1f}")
+    print(f"  Стд. откл.: {np.std(bg_values):.1f}")
+    
+    cnr = abs(np.mean(signal_values) - np.mean(bg_values)) / np.std(bg_values)
+    print(f"\nРасчетный CNR: {cnr:.2f}")
+
+def analyze_inserts(image, pixel_size):
+    """
+    Детальный анализ вставок фантома
+    """
+    print(f"\n=== АНАЛИЗ ВСТАВОК ФАНТОМА ===")
+    
+    # Поиск вставок по HU значениям
+    # LEXAN/Acrylic: ~120 HU
+    # PE (Polyethylene): ~-90 HU
+    # Вода: ~0 HU
+    
+    lexan_mask = (image > 80) & (image < 160)
+    pe_mask = (image > -120) & (image < -60)
+    water_mask = (image > -20) & (image < 20)
+    
+    # Подсчет пикселей каждого типа
+    lexan_pixels = np.sum(lexan_mask)
+    pe_pixels = np.sum(pe_mask)
+    water_pixels = np.sum(water_mask)
+    
+    print(f"LEXAN/Acrylic пиксели: {lexan_pixels}")
+    print(f"PE пиксели: {pe_pixels}")
+    print(f"Водные пиксели: {water_pixels}")
+    
+    # Расчет средних значений для каждого материала
+    if lexan_pixels > 0:
+        lexan_mean = np.mean(image[lexan_mask])
+        lexan_std = np.std(image[lexan_mask])
+        print(f"LEXAN: {lexan_mean:.1f} ± {lexan_std:.1f} HU")
+    
+    if pe_pixels > 0:
+        pe_mean = np.mean(image[pe_mask])
+        pe_std = np.std(image[pe_mask])
+        print(f"PE: {pe_mean:.1f} ± {pe_std:.1f} HU")
+    
+    if water_pixels > 0:
+        water_mean = np.mean(image[water_mask])
+        water_std = np.std(image[water_mask])
+        print(f"Вода: {water_mean:.1f} ± {water_std:.1f} HU")
 
 def main():
-    """
-    Анализ DICOM файлов и визуализация ROI для отладки
-    """
-    # Параметры ROI по умолчанию (можно изменить через командную строку)
-    signal_roi = [200, 200, 30, 30]  # x, y, width, height
-    background_roi = [250, 200, 30, 30]
-    metrics_roi = [150, 150, 200, 200]
-    edge_roi = [250, 250, 20, 20]
-
-    # Проверяем переданные аргументы
-    if len(sys.argv) > 1:
-        dicom_path = sys.argv[1]
-    else:
-        # Ищем DICOM файлы в структуре проекта
-        base_paths = ["data/raw/phantoms/reference", "data/raw/phantoms/test"]
-        dicom_path = None
-        
-        for base_path in base_paths:
-            if os.path.exists(base_path):
-                for root, dirs, files in os.walk(base_path):
-                    for file in files:
-                        if file.endswith('.dcm'):
-                            dicom_path = os.path.join(root, file)
-                            break
-                    if dicom_path:
-                        break
-            if dicom_path:
-                break
-                
-        if not dicom_path:
-            print("DICOM файлы не найдены. Укажите путь к DICOM файлу в аргументе.")
-            return
-
-    try:
-        # Загрузка DICOM файла
-        ds = pydicom.dcmread(dicom_path)
-        print(f"Успешно загружен DICOM файл: {dicom_path}")
-        
-        # Вывод основных метаданных
-        print("\n=== Основные метаданные DICOM ===")
-        print(f"SOP Class: {ds.SOPClassUID.name if hasattr(ds.SOPClassUID, 'name') else ds.SOPClassUID}")
-        print(f"Rows: {ds.Rows}, Columns: {ds.Columns}")
-        
-        # Вывод информации о размере пикселя
-        if hasattr(ds, 'PixelSpacing'):
-            pixel_size = ds.PixelSpacing
-            print(f"Pixel Spacing: {pixel_size} мм")
-            print(f"Параметр --pixel_size для программы: {pixel_size[0]}")
+    parser = argparse.ArgumentParser(description="Анализ DICOM файлов фантома Philips")
+    parser.add_argument("--input", "-i", required=True, 
+                       help="Путь к DICOM файлу или папке с файлами")
+    parser.add_argument("--output", "-o", default="debug_output",
+                       help="Папка для сохранения результатов анализа")
+    
+    args = parser.parse_args()
+    
+    input_path = Path(args.input)
+    
+    if input_path.is_file():
+        # Анализ одного файла
+        analyze_phantom_structure(str(input_path), args.output)
+    elif input_path.is_dir():
+        # Анализ первого DICOM файла в папке
+        dicom_files = list(input_path.glob("*.dcm")) + list(input_path.glob("*.DCM"))
+        if dicom_files:
+            print(f"Найдено {len(dicom_files)} DICOM файлов")
+            print(f"Анализируется первый файл: {dicom_files[0]}")
+            analyze_phantom_structure(str(dicom_files[0]), args.output)
         else:
-            print("Внимание: В файле отсутствует информация о PixelSpacing!")
-        
-        # Другие важные параметры
-        if hasattr(ds, 'KVP'):
-            print(f"kVp: {ds.KVP}")
-        if hasattr(ds, 'XRayTubeCurrent'):
-            print(f"mA: {ds.XRayTubeCurrent}")
-        if hasattr(ds, 'ExposureTime'):
-            print(f"Exposure Time: {ds.ExposureTime} мс")
-        if hasattr(ds, 'SliceThickness'):
-            print(f"Slice Thickness: {ds.SliceThickness} мм")
-        
-        # Визуализация изображения с ROI
-        plt.figure(figsize=(10, 8))
-        plt.imshow(ds.pixel_array, cmap='gray')
-        plt.title(f'DICOM Image with ROIs\nPath: {os.path.basename(dicom_path)}')
-        
-        # Отображение ROI разными цветами
-        roi_list = [
-            (signal_roi, 'r', 'signal_roi'),
-            (background_roi, 'b', 'background_roi'),
-            (metrics_roi, 'g', 'metrics_roi'),
-            (edge_roi, 'y', 'edge_roi')
-        ]
-        
-        for roi, color, label in roi_list:
-            x, y, w, h = roi
-            rect = plt.Rectangle((x, y), w, h, linewidth=2, edgecolor=color, facecolor='none')
-            plt.gca().add_patch(rect)
-            plt.text(x, y-5, label, color=color)
-        
-        # Проверка статистики в ROI
-        print("\n=== Статистика ROI ===")
-        for roi, _, label in roi_list:
-            x, y, w, h = roi
-            if y+h <= ds.pixel_array.shape[0] and x+w <= ds.pixel_array.shape[1]:
-                roi_data = ds.pixel_array[y:y+h, x:x+w]
-                mean_val = np.mean(roi_data)
-                std_val = np.std(roi_data)
-                print(f"{label}: Среднее={mean_val:.2f}, СКО={std_val:.2f}, Размер={w}x{h} пикс")
-            else:
-                print(f"{label}: Ошибка - ROI выходит за границы изображения!")
-        
-        # Сохранение и отображение результата
-        output_dir = "data/debug"
-        os.makedirs(output_dir, exist_ok=True)
-        output_path = os.path.join(output_dir, "debug_roi.png")
-        plt.savefig(output_path)
-        plt.savefig("debug_roi.png")
-        print(f"\nИзображение с ROI сохранено в {output_path} и debug_roi.png")
-        plt.show()
-        
-    except Exception as e:
-        print(f"Ошибка при работе с DICOM файлом: {e}")
+            print("DICOM файлы не найдены в указанной папке")
+    else:
+        print(f"Путь не найден: {input_path}")
 
 if __name__ == "__main__":
     main()

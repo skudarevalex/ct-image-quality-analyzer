@@ -1,501 +1,448 @@
 #!/usr/bin/env python3
 """
-Скрипт для анализа фантомных КТ-изображений
-Выполняет комплексный анализ качества изображений с расчетом различных метрик
+Скрипт для запуска анализа качества фантомных КТ изображений
+Поддерживает различные алгоритмы реконструкции и уровни дозы
 """
 
-import os
-import sys
 import argparse
 import logging
+import sys
 from pathlib import Path
-import pandas as pd
-import numpy as np
-from typing import Dict, List, Tuple, Optional
+import yaml
+import json
+from datetime import datetime
+from typing import Dict, List, Optional
 
-# Добавляем src в путь для импорта модулей
-sys.path.append(os.path.join(os.path.dirname(__file__), '..', 'src'))
+# Добавляем путь к модулям проекта
+sys.path.append(str(Path(__file__).parent.parent))
 
-from data.loaders import load_dicom_series, get_series_info
-from metrics.traditional import calculate_noise, calculate_cnr, calculate_snr
-from metrics.structural import calculate_ssim, calculate_ms_ssim, calculate_rmse
-from metrics.noise import calculate_nps, analyze_nps_characteristics
-from metrics.transfer import calculate_mtf_edge, calculate_mtf_wire, calculate_ttf
-from metrics.detectability import calculate_detectability_index
-from analysis.phantom import PhantomAnalyzer
-from visualization.plots import create_dose_response_plots, create_heatmap_comparison
+try:
+    from src.analysis.phantom import PhantomAnalyzer
+    from src.data.loaders import DicomLoader
+    from src.visualization.plots import save_slice_images_with_roi
+except ImportError as e:
+    print(f"Ошибка импорта модулей: {e}")
+    print("Убедитесь, что проект установлен: pip install -e .")
+    sys.exit(1)
 
-# Настройка логирования
-logging.basicConfig(
-    level=logging.INFO,
-    format='%(asctime)s - %(levelname)s - %(message)s',
-    handlers=[
-        logging.FileHandler('phantom_analysis.log'),
-        logging.StreamHandler()
-    ]
-)
-logger = logging.getLogger(__name__)
+def setup_logging(log_level: str = "INFO") -> None:
+    """Настройка системы логирования"""
+    log_format = "%(asctime)s - %(name)s - %(levelname)s - %(message)s"
+    logging.basicConfig(
+        level=getattr(logging, log_level.upper()),
+        format=log_format,
+        handlers=[
+            logging.StreamHandler(sys.stdout),
+            logging.FileHandler("phantom_analysis.log")
+        ]
+    )
 
+def load_config(config_path: Optional[str] = None) -> Dict:
+    """Загрузка конфигурационного файла"""
+    if config_path and Path(config_path).exists():
+        try:
+            with open(config_path, 'r', encoding='utf-8') as f:
+                return yaml.safe_load(f)
+        except Exception as e:
+            logging.warning(f"Не удалось загрузить конфиг {config_path}: {e}")
+    
+    # Конфигурация по умолчанию
+    return {
+        'analysis': {
+            'default_pixel_size': 0.488,
+            'default_metrics': ['noise', 'cnr', 'ssim', 'msssim', 'rmse']
+        },
+        'roi': {
+            'phantom': {
+                'signal': [200, 200, 30, 30],
+                'background': [250, 200, 30, 30],
+                'metrics': [150, 150, 200, 200],
+                'edge': [200, 100, 30, 30],
+                'wire': [250, 250, 40, 40]
+            }
+        }
+    }
 
-def parse_arguments():
-    """Парсинг аргументов командной строки"""
+def parse_roi_string(roi_str: str) -> List[int]:
+    """Парсинг строки ROI координат"""
+    try:
+        return [int(x.strip()) for x in roi_str.split(',')]
+    except:
+        raise ValueError(f"Некорректный формат ROI: {roi_str}. Ожидается: x,y,width,height")
+
+def validate_directories(reference_dir: str, test_dir: str) -> bool:
+    """Валидация входных директорий"""
+    ref_path = Path(reference_dir)
+    test_path = Path(test_dir)
+    
+    if not ref_path.exists():
+        logging.error(f"Референсная директория не найдена: {reference_dir}")
+        return False
+    
+    if not test_path.exists():
+        logging.error(f"Тестовая директория не найдена: {test_dir}")
+        return False
+    
+    # Проверка наличия DICOM файлов
+    ref_dicoms = list(ref_path.rglob("*.dcm")) + list(ref_path.rglob("*.DCM"))
+    test_dicoms = list(test_path.rglob("*.dcm")) + list(test_path.rglob("*.DCM"))
+    
+    if not ref_dicoms:
+        logging.error(f"DICOM файлы не найдены в референсной директории: {reference_dir}")
+        return False
+    
+    if not test_dicoms:
+        logging.error(f"DICOM файлы не найдены в тестовой директории: {test_dir}")
+        return False
+    
+    logging.info(f"Найдено {len(ref_dicoms)} референсных и {len(test_dicoms)} тестовых DICOM файлов")
+    return True
+
+def load_images_from_directory(directory: str, loader: DicomLoader, 
+                              slice_range: Optional[str] = None) -> List[Dict]:
+    """Загрузка изображений из директории"""
+    try:
+        # Загрузка серии
+        images = loader.load_series_from_directory(directory, sort_by='InstanceNumber')
+        
+        if not images:
+            logging.error(f"Не удалось загрузить изображения из: {directory}")
+            return []
+        
+        # Применение диапазона срезов если указан
+        if slice_range:
+            try:
+                start, end = map(int, slice_range.split(','))
+                if 0 <= start < len(images) and start < end <= len(images):
+                    images = images[start:end]
+                    logging.info(f"Применен диапазон срезов [{start}:{end}]")
+                else:
+                    logging.warning(f"Некорректный диапазон срезов: {slice_range}")
+            except:
+                logging.warning(f"Не удалось распарсить диапазон срезов: {slice_range}")
+        
+        # Преобразование в нужный формат
+        formatted_images = []
+        for image, metadata in images:
+            formatted_images.append({
+                'image': image,
+                'metadata': metadata,
+                'file_path': metadata.get('filename', 'Unknown')
+            })
+        
+        logging.info(f"Загружено {len(formatted_images)} изображений из {directory}")
+        return formatted_images
+        
+    except Exception as e:
+        logging.error(f"Ошибка при загрузке изображений из {directory}: {str(e)}")
+        return []
+
+def create_roi_config(args) -> Dict:
+    """Создание конфигурации ROI из аргументов командной строки"""
+    roi_config = {}
+    
+    if args.signal_roi:
+        roi_config['signal'] = tuple(parse_roi_string(args.signal_roi))
+    
+    if args.background_roi:
+        roi_config['background'] = tuple(parse_roi_string(args.background_roi))
+    
+    if args.metrics_roi:
+        roi_config['metrics'] = tuple(parse_roi_string(args.metrics_roi))
+    
+    if args.use_wire_mtf and args.wire_roi:
+        roi_config['wire'] = tuple(parse_roi_string(args.wire_roi))
+    elif args.edge_roi:
+        roi_config['edge'] = tuple(parse_roi_string(args.edge_roi))
+    
+    return roi_config
+
+def create_output_structure(output_dir: str) -> Dict[str, Path]:
+    """Создание структуры выходных папок"""
+    output_path = Path(output_dir)
+    
+    paths = {
+        'base': output_path,
+        'csv': output_path / 'csv' / 'phantoms',
+        'figures': output_path / 'figures' / 'phantoms',
+        'slices': output_path / 'figures' / 'phantoms' / 'slices',
+        'reports': output_path / 'reports'
+    }
+    
+    # Создание всех папок
+    for path in paths.values():
+        path.mkdir(parents=True, exist_ok=True)
+    
+    return paths
+
+def save_analysis_info(output_paths: Dict[str, Path], args, roi_config: Dict, 
+                      results_summary: Dict) -> None:
+    """Сохранение информации об анализе"""
+    try:
+        analysis_info = {
+            'analysis_timestamp': datetime.now().isoformat(),
+            'script_version': '1.0.0',
+            'parameters': {
+                'reference_dir': args.reference,
+                'test_dir': args.test,
+                'pixel_size': args.pixel_size,
+                'metrics': args.metrics.split(',') if args.metrics else [],
+                'slice_range': args.slice_range,
+                'use_wire_mtf': args.use_wire_mtf,
+            },
+            'roi_config': {k: list(v) for k, v in roi_config.items()},
+            'results_summary': results_summary
+        }
+        
+        # Сохранение в JSON
+        info_file = output_paths['reports'] / 'analysis_info.json'
+        with open(info_file, 'w', encoding='utf-8') as f:
+            json.dump(analysis_info, f, indent=2, ensure_ascii=False)
+        
+        logging.info(f"Информация об анализе сохранена: {info_file}")
+        
+    except Exception as e:
+        logging.error(f"Ошибка при сохранении информации об анализе: {str(e)}")
+
+def main():
+    """Основная функция"""
     parser = argparse.ArgumentParser(
-        description='Анализ фантомных КТ-изображений с расчетом метрик качества'
+        description="Анализ качества фантомных КТ изображений",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="""
+Примеры использования:
+
+Базовый анализ:
+    python run_phantom_analysis.py --reference data/raw/phantoms/reference --test data/raw/phantoms/test --output data/results/phantom_analysis
+
+Анализ с кастомными ROI:
+    python run_phantom_analysis.py --reference data/raw/phantoms/reference --test data/raw/phantoms/test --output data/results --signal_roi 200,200,30,30 --background_roi 250,200,30,30
+
+Анализ с MTF по проволоке:
+    python run_phantom_analysis.py --reference data/raw/phantoms/reference --test data/raw/phantoms/test --output data/results --use_wire_mtf --wire_roi 250,250,40,40
+
+Анализ с определенными метриками:
+    python run_phantom_analysis.py --reference data/raw/phantoms/reference --test data/raw/phantoms/test --output data/results --metrics "noise,cnr,ssim,rmse"
+        """
     )
     
-    # Обязательные параметры
-    parser.add_argument('--reference', type=str, required=True,
+    # Обязательные аргументы
+    parser.add_argument('--reference', '-r', required=True,
                        help='Путь к директории с референсными изображениями')
-    parser.add_argument('--test', type=str, required=True,
+    parser.add_argument('--test', '-t', required=True,
                        help='Путь к директории с тестовыми изображениями')
-    parser.add_argument('--output', type=str, required=True,
+    parser.add_argument('--output', '-o', required=True,
                        help='Путь для сохранения результатов')
     
     # ROI параметры
-    parser.add_argument('--signal_roi', type=str, required=True,
-                       help='ROI сигнала в формате x,y,width,height')
-    parser.add_argument('--background_roi', type=str, required=True,
-                       help='ROI фона в формате x,y,width,height')
-    parser.add_argument('--metrics_roi', type=str, required=True,
-                       help='ROI для структурных метрик в формате x,y,width,height')
-    parser.add_argument('--edge_roi', type=str, default=None,
-                       help='ROI края для расчета MTF в формате x,y,width,height')
-    parser.add_argument('--wire_roi', type=str, default=None,
-                       help='ROI для проволоки в формате x,y,width,height')
+    parser.add_argument('--signal_roi', 
+                       help='ROI для сигнала (x,y,width,height), например: 200,200,30,30')
+    parser.add_argument('--background_roi',
+                       help='ROI для фона (x,y,width,height), например: 250,200,30,30')
+    parser.add_argument('--metrics_roi',
+                       help='ROI для структурных метрик (x,y,width,height), например: 150,150,200,200')
+    parser.add_argument('--edge_roi',
+                       help='ROI с краем для MTF (x,y,width,height), например: 200,100,30,30')
+    parser.add_argument('--wire_roi',
+                       help='ROI с проволокой для MTF (x,y,width,height), например: 250,250,40,40')
     
-    # Параметры MTF
+    # MTF параметры
     parser.add_argument('--use_wire_mtf', action='store_true',
-                       help='Использовать расчет MTF по проволоке вместо края')
-    
-    # Технические параметры
-    parser.add_argument('--pixel_size', type=float, required=True,
-                       help='Размер пикселя в мм')
-    parser.add_argument('--slice_range', type=str, default=None,
-                       help='Диапазон срезов для обработки в формате start,end')
+                       help='Использовать расчет MTF по проволоке (требует --wire_roi)')
     
     # Параметры анализа
-    parser.add_argument('--lesion_sizes', type=str, default='5,10',
-                       help='Размеры очагов для расчета d\' (мм), разделенные запятыми')
-    parser.add_argument('--lesion_contrasts', type=str, default='50,100',
-                       help='Контрасты очагов для расчета d\' (HU), разделенные запятыми')
+    parser.add_argument('--pixel_size', type=float, default=0.488,
+                       help='Размер пикселя в мм (по умолчанию: 0.488)')
+    parser.add_argument('--metrics', 
+                       help='Список метрик через запятую (например: noise,cnr,ssim,msssim,rmse)')
+    parser.add_argument('--slice_range',
+                       help='Диапазон срезов для обработки (start,end), например: 5,15')
     
-    # Дополнительные параметры
-    parser.add_argument('--verbose', action='store_true',
-                       help='Подробный вывод информации')
+    # Дополнительные опции
+    parser.add_argument('--config', help='Путь к конфигурационному файлу')
+    parser.add_argument('--log_level', default='INFO', choices=['DEBUG', 'INFO', 'WARNING', 'ERROR'],
+                       help='Уровень логирования')
     parser.add_argument('--create_plots', action='store_true',
-                       help='Создавать графики результатов')
+                       help='Создавать изображения срезов с ROI')
     
-    return parser.parse_args()
-
-
-def parse_roi_string(roi_str: str) -> List[int]:
-    """Парсинг строки ROI в список координат"""
+    args = parser.parse_args()
+    
+    # Настройка логирования
+    setup_logging(args.log_level)
+    
+    logging.info("Запуск анализа фантомных КТ изображений")
+    logging.info(f"Параметры: {vars(args)}")
+    
     try:
-        return [int(x) for x in roi_str.split(',')]
-    except (ValueError, AttributeError):
-        raise ValueError(f"Неверный формат ROI: {roi_str}. Ожидается 'x,y,width,height'")
-
-
-def parse_slice_range(slice_range_str: Optional[str]) -> Optional[Tuple[int, int]]:
-    """Парсинг диапазона срезов"""
-    if slice_range_str is None:
-        return None
-    try:
-        start, end = slice_range_str.split(',')
-        return (int(start), int(end))
-    except (ValueError, AttributeError):
-        raise ValueError(f"Неверный формат диапазона срезов: {slice_range_str}")
-
-
-def calculate_transfer_function(slice_data: np.ndarray, 
-                              edge_roi: Optional[List[int]], 
-                              wire_roi: Optional[List[int]],
-                              use_wire_mtf: bool, 
-                              pixel_size: float) -> Dict:
-    """
-    Расчет функции передачи (MTF/TTF) по краю или проволоке
-    
-    Args:
-        slice_data: Данные среза
-        edge_roi: ROI края
-        wire_roi: ROI проволоки
-        use_wire_mtf: Флаг использования MTF по проволоке
-        pixel_size: Размер пикселя в мм
+        # Загрузка конфигурации
+        config = load_config(args.config)
         
-    Returns:
-        Словарь с результатами расчета MTF/TTF
-    """
-    results = {}
-    
-    if use_wire_mtf and wire_roi:
-        logger.info(f"Расчет MTF по проволоке с ROI: {wire_roi}")
-        try:
-            mtf_result = calculate_mtf_wire(slice_data, wire_roi, pixel_size)
-            results.update({
-                'mtf_method': 'wire',
-                'mtf_values': mtf_result['mtf_values'],
-                'spatial_frequencies': mtf_result['spatial_frequencies'],
-                'mtf50': mtf_result['mtf50'],
-                'mtf10': mtf_result['mtf10'],
-                'ttf50': mtf_result['mtf50'],  # Для совместимости
-                'ttf10': mtf_result['mtf10'],  # Для совместимости
-                'wire_position': mtf_result.get('wire_position'),
-                'wire_width': mtf_result.get('wire_width')
-            })
-        except Exception as e:
-            logger.error(f"Ошибка при расчете MTF по проволоке: {e}")
-            logger.info("Переход к расчету MTF по краю...")
-            use_wire_mtf = False
-    
-    if not use_wire_mtf and edge_roi:
-        logger.info(f"Расчет MTF по краю с ROI: {edge_roi}")
-        try:
-            mtf_values, spatial_freq = calculate_mtf_edge(slice_data, edge_roi)
-            
-            # Расчет TTF50 и TTF10
-            ttf50_idx = np.where(mtf_values >= 0.5)[0]
-            ttf10_idx = np.where(mtf_values >= 0.1)[0]
-            
-            ttf50 = spatial_freq[ttf50_idx[-1]] if len(ttf50_idx) > 0 else 0
-            ttf10 = spatial_freq[ttf10_idx[-1]] if len(ttf10_idx) > 0 else 0
-            
-            results.update({
-                'mtf_method': 'edge',
-                'mtf_values': mtf_values,
-                'spatial_frequencies': spatial_freq,
-                'mtf50': ttf50,
-                'mtf10': ttf10,
-                'ttf50': ttf50,
-                'ttf10': ttf10
-            })
-        except Exception as e:
-            logger.error(f"Ошибка при расчете MTF по краю: {e}")
-            # Заполняем значения по умолчанию
-            results.update({
-                'mtf_method': 'failed',
-                'mtf_values': None,
-                'spatial_frequencies': None,
-                'mtf50': 0,
-                'mtf10': 0,
-                'ttf50': 0,
-                'ttf10': 0
-            })
-    
-    return results
-
-
-def analyze_single_series(series_path: str, 
-                         reference_data: Optional[np.ndarray],
-                         rois: Dict[str, List[int]], 
-                         pixel_size: float,
-                         slice_range: Optional[Tuple[int, int]],
-                         lesion_sizes: List[float],
-                         lesion_contrasts: List[float],
-                         use_wire_mtf: bool = False) -> Dict:
-    """
-    Анализ одной серии изображений
-    
-    Args:
-        series_path: Путь к серии изображений
-        reference_data: Референсные данные для структурных метрик
-        rois: Словарь с ROI
-        pixel_size: Размер пикселя
-        slice_range: Диапазон срезов
-        lesion_sizes: Размеры очагов для d'
-        lesion_contrasts: Контрасты очагов для d'
-        use_wire_mtf: Использовать MTF по проволоке
+        # Валидация входных директорий
+        if not validate_directories(args.reference, args.test):
+            sys.exit(1)
         
-    Returns:
-        Словарь с результатами анализа
-    """
-    logger.info(f"Анализ серии: {series_path}")
-    
-    # Загрузка данных
-    try:
-        volume_data, metadata = load_dicom_series(series_path)
-        series_info = get_series_info(metadata)
-    except Exception as e:
-        logger.error(f"Ошибка загрузки данных: {e}")
-        return {}
-    
-    # Применение диапазона срезов
-    if slice_range:
-        start_slice, end_slice = slice_range
-        volume_data = volume_data[start_slice:end_slice]
-        logger.info(f"Использованы срезы {start_slice}-{end_slice}")
-    
-    # Выбор среднего среза для анализа
-    middle_slice_idx = volume_data.shape[0] // 2
-    slice_data = volume_data[middle_slice_idx]
-    
-    results = {
-        'series_path': series_path,
-        'series_description': series_info.get('series_description', 'Unknown'),
-        'reconstruction_algorithm': series_info.get('reconstruction_algorithm', 'Unknown'),
-        'slice_thickness': series_info.get('slice_thickness', 0),
-        'kvp': series_info.get('kvp', 0),
-        'mas': series_info.get('mas', 0),
-        'ctdi_vol': series_info.get('ctdi_vol', 0),
-        'dlp': series_info.get('dlp', 0),
-        'pixel_size': pixel_size,
-        'analyzed_slice': middle_slice_idx,
-        'total_slices': volume_data.shape[0]
-    }
-    
-    # Расчет традиционных метрик
-    try:
-        # Шум
-        noise = calculate_noise(slice_data, rois['background'])
-        results['noise'] = noise
+        # Создание структуры выходных папок
+        output_paths = create_output_structure(args.output)
+        logging.info(f"Результаты будут сохранены в: {output_paths['base']}")
         
-        # CNR и SNR
-        cnr = calculate_cnr(slice_data, rois['signal'], rois['background'])
-        snr = calculate_snr(slice_data, rois['signal'])
-        results['cnr'] = cnr
-        results['snr'] = snr
+        # Создание конфигурации ROI
+        roi_config = create_roi_config(args)
         
-        logger.info(f"Традиционные метрики: шум={noise:.2f}, CNR={cnr:.2f}, SNR={snr:.2f}")
+        # Применение ROI по умолчанию если не указаны
+        default_rois = config['roi']['phantom']
+        for roi_name, default_roi in default_rois.items():
+            if roi_name not in roi_config:
+                roi_config[roi_name] = tuple(default_roi)
+                logging.info(f"Используется ROI по умолчанию для {roi_name}: {default_roi}")
         
-    except Exception as e:
-        logger.error(f"Ошибка расчета традиционных метрик: {e}")
-        results['noise'] = 0
-        results['cnr'] = 0
-        results['snr'] = 0
-    
-    # Расчет структурных метрик (если есть референсные данные)
-    if reference_data is not None:
-        try:
-            ref_slice = reference_data[middle_slice_idx]
-            
-            # Извлечение ROI для структурных метрик
-            x, y, w, h = rois['metrics']
-            test_roi = slice_data[y:y+h, x:x+w]
-            ref_roi = ref_slice[y:y+h, x:x+w]
-            
-            ssim = calculate_ssim(test_roi, ref_roi)
-            ms_ssim = calculate_ms_ssim(test_roi, ref_roi)
-            rmse = calculate_rmse(test_roi, ref_roi)
-            
-            results['ssim'] = ssim
-            results['ms_ssim'] = ms_ssim
-            results['rmse'] = rmse
-            
-            logger.info(f"Структурные метрики: SSIM={ssim:.3f}, MS-SSIM={ms_ssim:.3f}, RMSE={rmse:.2f}")
-            
-        except Exception as e:
-            logger.error(f"Ошибка расчета структурных метрик: {e}")
-            results['ssim'] = 0
-            results['ms_ssim'] = 0
-            results['rmse'] = 0
-    
-    # Расчет NPS
-    try:
-        nps_result = calculate_nps(slice_data, rois['background'], pixel_size)
-        nps_characteristics = analyze_nps_characteristics(
-            nps_result['nps_2d'], 
-            nps_result['freq_x'], 
-            nps_result['freq_y']
+        # Определение метрик для анализа
+        if args.metrics:
+            metrics_list = [m.strip() for m in args.metrics.split(',')]
+        else:
+            metrics_list = config['analysis']['default_metrics']
+        
+        logging.info(f"Метрики для анализа: {metrics_list}")
+        logging.info(f"ROI конфигурация: {roi_config}")
+        
+        # Инициализация загрузчика и анализатора
+        loader = DicomLoader()
+        analyzer = PhantomAnalyzer(config, args.pixel_size)
+        
+        # Загрузка референсных изображений
+        logging.info("Загрузка референсных изображений...")
+        reference_images = load_images_from_directory(args.reference, loader, args.slice_range)
+        
+        if not reference_images:
+            logging.error("Не удалось загрузить референсные изображения")
+            sys.exit(1)
+        
+        # Загрузка тестовых изображений
+        logging.info("Загрузка тестовых изображений...")
+        
+        # Поиск всех подпапок в тестовой директории
+        test_path = Path(args.test)
+        test_subdirs = [d for d in test_path.iterdir() if d.is_dir()]
+        
+        if not test_subdirs:
+            # Если подпапок нет, загружаем из основной папки
+            test_images = load_images_from_directory(args.test, loader, args.slice_range)
+        else:
+            # Загружаем из всех подпапок
+            test_images = []
+            for subdir in test_subdirs:
+                subdir_images = load_images_from_directory(str(subdir), loader, args.slice_range)
+                # Добавляем информацию о подпапке в путь файла
+                for img_data in subdir_images:
+                    img_data['file_path'] = f"{subdir.name}/{img_data['file_path']}"
+                test_images.extend(subdir_images)
+        
+        if not test_images:
+            logging.error("Не удалось загрузить тестовые изображения")
+            sys.exit(1)
+        
+        logging.info(f"Загружено {len(reference_images)} референсных и {len(test_images)} тестовых изображений")
+        
+        # Запуск анализа
+        logging.info("Начало анализа изображений...")
+        results = analyzer.analyze_phantom_series(
+            reference_images, test_images, roi_config, metrics_list
         )
         
-        results['nps_peak'] = nps_characteristics['peak_frequency']
-        results['nps_avg_freq'] = nps_characteristics['average_frequency']
-        results['nps_area'] = nps_characteristics['total_area']
+        if not results:
+            logging.error("Анализ не дал результатов")
+            sys.exit(1)
         
-        logger.info(f"NPS метрики: пик={nps_characteristics['peak_frequency']:.3f}, "
-                   f"средняя частота={nps_characteristics['average_frequency']:.3f}")
+        logging.info(f"Анализ завершен. Получено {len(results)} результатов")
         
-    except Exception as e:
-        logger.error(f"Ошибка расчета NPS: {e}")
-        results['nps_peak'] = 0
-        results['nps_avg_freq'] = 0
-        results['nps_area'] = 0
-    
-    # Расчет MTF/TTF
-    try:
-        mtf_result = calculate_transfer_function(
-            slice_data, 
-            rois.get('edge'), 
-            rois.get('wire'),
-            use_wire_mtf, 
-            pixel_size
+        # Сохранение результатов в CSV
+        csv_saved = analyzer.save_results_to_csv(
+            output_paths['csv'], 
+            'phantom_metrics_results.csv'
         )
-        results.update(mtf_result)
         
-        logger.info(f"MTF метрики: TTF50={mtf_result.get('ttf50', 0):.3f}, "
-                   f"TTF10={mtf_result.get('ttf10', 0):.3f} (метод: {mtf_result.get('mtf_method', 'unknown')})")
+        if not csv_saved:
+            logging.error("Не удалось сохранить результаты в CSV")
+            sys.exit(1)
         
-    except Exception as e:
-        logger.error(f"Ошибка расчета MTF: {e}")
-        results.update({
-            'mtf_method': 'failed',
-            'ttf50': 0,
-            'ttf10': 0
-        })
-    
-    # Расчет индекса обнаружения
-    try:
-        for size in lesion_sizes:
-            for contrast in lesion_contrasts:
-                d_prime = calculate_detectability_index(
-                    noise=results['noise'],
-                    ttf50=results.get('ttf50', 0),
-                    lesion_size=size,
-                    lesion_contrast=contrast,
-                    pixel_size=pixel_size
-                )
-                results[f'd_prime_{size}mm_{contrast}HU'] = d_prime
-                
-        logger.info(f"Рассчитаны индексы обнаружения для {len(lesion_sizes)} размеров и {len(lesion_contrasts)} контрастов")
-        
-    except Exception as e:
-        logger.error(f"Ошибка расчета индекса обнаружения: {e}")
-    
-    return results
-
-
-def main():
-    """Основная функция скрипта"""
-    args = parse_arguments()
-    
-    # Настройка уровня логирования
-    if args.verbose:
-        logging.getLogger().setLevel(logging.DEBUG)
-    
-    # Парсинг параметров
-    try:
-        signal_roi = parse_roi_string(args.signal_roi)
-        background_roi = parse_roi_string(args.background_roi)
-        metrics_roi = parse_roi_string(args.metrics_roi)
-        
-        edge_roi = parse_roi_string(args.edge_roi) if args.edge_roi else None
-        wire_roi = parse_roi_string(args.wire_roi) if args.wire_roi else None
-        
-        slice_range = parse_slice_range(args.slice_range)
-        
-        lesion_sizes = [float(x) for x in args.lesion_sizes.split(',')]
-        lesion_contrasts = [float(x) for x in args.lesion_contrasts.split(',')]
-        
-    except ValueError as e:
-        logger.error(f"Ошибка парсинга параметров: {e}")
-        sys.exit(1)
-    
-    # Проверка ROI для MTF
-    if args.use_wire_mtf and not wire_roi:
-        logger.error("Для использования MTF по проволоке необходимо указать --wire_roi")
-        sys.exit(1)
-    
-    if not args.use_wire_mtf and not edge_roi:
-        logger.error("Для использования MTF по краю необходимо указать --edge_roi")
-        sys.exit(1)
-    
-    # Создание словаря ROI
-    rois = {
-        'signal': signal_roi,
-        'background': background_roi,
-        'metrics': metrics_roi,
-        'edge': edge_roi,
-        'wire': wire_roi
-    }
-    
-    logger.info(f"Параметры анализа:")
-    logger.info(f"  ROI сигнала: {signal_roi}")
-    logger.info(f"  ROI фона: {background_roi}")
-    logger.info(f"  ROI метрик: {metrics_roi}")
-    logger.info(f"  MTF метод: {'проволока' if args.use_wire_mtf else 'край'}")
-    logger.info(f"  ROI для MTF: {wire_roi if args.use_wire_mtf else edge_roi}")
-    logger.info(f"  Размер пикселя: {args.pixel_size} мм")
-    logger.info(f"  Диапазон срезов: {slice_range}")
-    
-    # Создание выходной директории
-    output_path = Path(args.output)
-    output_path.mkdir(parents=True, exist_ok=True)
-    
-    # Загрузка референсных данных
-    reference_data = None
-    if os.path.exists(args.reference):
-        try:
-            reference_data, _ = load_dicom_series(args.reference)
-            if slice_range:
-                start_slice, end_slice = slice_range
-                reference_data = reference_data[start_slice:end_slice]
-            logger.info(f"Загружены референсные данные: {reference_data.shape}")
-        except Exception as e:
-            logger.warning(f"Не удалось загрузить референсные данные: {e}")
-    
-    # Поиск тестовых серий
-    test_series = []
-    for root, dirs, files in os.walk(args.test):
-        if any(f.lower().endswith('.dcm') for f in files):
-            test_series.append(root)
-    
-    logger.info(f"Найдено {len(test_series)} тестовых серий")
-    
-    # Анализ каждой серии
-    all_results = []
-    for i, series_path in enumerate(test_series, 1):
-        logger.info(f"Обработка серии {i}/{len(test_series)}: {os.path.basename(series_path)}")
-        
-        try:
-            series_results = analyze_single_series(
-                series_path,
-                reference_data,
-                rois,
-                args.pixel_size,
-                slice_range,
-                lesion_sizes,
-                lesion_contrasts,
-                args.use_wire_mtf
-            )
-            
-            if series_results:
-                all_results.append(series_results)
-                logger.info(f"Серия обработана успешно")
-            else:
-                logger.warning(f"Серия пропущена из-за ошибок")
-                
-        except Exception as e:
-            logger.error(f"Критическая ошибка при обработке серии {series_path}: {e}")
-            continue
-    
-    # Сохранение результатов
-    if all_results:
-        df_results = pd.DataFrame(all_results)
-        
-        # Сохранение в CSV
-        csv_path = output_path / 'phantom_metrics_results.csv'
-        df_results.to_csv(csv_path, index=False)
-        logger.info(f"Результаты сохранены в {csv_path}")
-        
-        # Создание сводной статистики
-        summary_stats = df_results.describe()
-        summary_path = output_path / 'summary_statistics.csv'
-        summary_stats.to_csv(summary_path)
-        logger.info(f"Сводная статистика сохранена в {summary_path}")
-        
-        # Создание графиков (если запрошено)
+        # Создание изображений срезов с ROI (если запрошено)
         if args.create_plots:
+            logging.info("Создание изображений срезов с ROI...")
             try:
-                figures_path = output_path / 'figures'
-                figures_path.mkdir(exist_ok=True)
+                # Сохраняем первое референсное изображение с ROI
+                if reference_images:
+                    save_slice_images_with_roi(
+                        reference_images[0]['image'],
+                        roi_config,
+                        output_paths['slices'],
+                        "reference_image_with_roi.png",
+                        title="Референсное изображение с ROI"
+                    )
                 
-                # Графики зависимости от дозы
-                if 'ctdi_vol' in df_results.columns:
-                    create_dose_response_plots(df_results, str(figures_path))
+                # Сохраняем несколько тестовых изображений
+                for i, test_data in enumerate(test_images[:3]):  # Первые 3 изображения
+                    algorithm = test_data.get('file_path', f'test_{i}').replace('/', '_')
+                    save_slice_images_with_roi(
+                        test_data['image'],
+                        roi_config,
+                        output_paths['slices'],
+                        f"{algorithm}_with_roi.png",
+                        title=f"Тестовое изображение: {algorithm}"
+                    )
                 
-                # Тепловые карты сравнения
-                create_heatmap_comparison(df_results, str(figures_path))
-                
-                logger.info(f"Графики сохранены в {figures_path}")
+                logging.info(f"Изображения срезов сохранены в: {output_paths['slices']}")
                 
             except Exception as e:
-                logger.error(f"Ошибка создания графиков: {e}")
+                logging.warning(f"Не удалось создать изображения срезов: {str(e)}")
         
-        logger.info(f"Анализ завершен. Обработано {len(all_results)} серий из {len(test_series)}")
+        # Получение сводной статистики
+        summary = analyzer.get_summary_statistics()
         
-    else:
-        logger.error("Не удалось обработать ни одной серии")
+        # Сравнение алгоритмов
+        comparison_results = analyzer.compare_algorithms('FBP', 100)
+        
+        # Расчет потенциала снижения дозы
+        dose_reduction_results = analyzer.calculate_dose_reduction_potential('FBP', 100)
+        
+        # Сохранение дополнительной информации
+        save_analysis_info(output_paths, args, roi_config, summary)
+        
+        # Сохранение сравнительного анализа
+        try:
+            with open(output_paths['reports'] / 'algorithm_comparison.json', 'w', encoding='utf-8') as f:
+                json.dump(comparison_results, f, indent=2, ensure_ascii=False)
+            
+            with open(output_paths['reports'] / 'dose_reduction_analysis.json', 'w', encoding='utf-8') as f:
+                json.dump(dose_reduction_results, f, indent=2, ensure_ascii=False)
+                
+            logging.info("Сравнительный анализ сохранен в папке reports")
+            
+        except Exception as e:
+            logging.warning(f"Не удалось сохранить сравнительный анализ: {str(e)}")
+        
+        # Вывод сводной информации
+        logging.info("=== РЕЗУЛЬТАТЫ АНАЛИЗА ===")
+        logging.info(f"Общее количество изображений: {summary.get('total_images', 0)}")
+        logging.info(f"Алгоритмы: {', '.join(summary.get('algorithms', []))}")
+        logging.info(f"Уровни дозы: {summary.get('dose_levels', [])}")
+        logging.info(f"Рассчитанные метрики: {', '.join(summary.get('metrics_calculated', []))}")
+        
+        # Вывод информации о потенциале снижения дозы
+        if 'algorithm_results' in dose_reduction_results:
+            logging.info("\n=== ПОТЕНЦИАЛ СНИЖЕНИЯ ДОЗЫ ===")
+            for algorithm, data in dose_reduction_results['algorithm_results'].items():
+                reduction = data.get('dose_reduction_potential_percent', 0)
+                min_dose = data.get('min_acceptable_dose_percent', 100)
+                logging.info(f"{algorithm}: {reduction:.1f}% снижения дозы (мин. доза: {min_dose}%)")
+        
+        logging.info(f"\nВсе результаты сохранены в: {output_paths['base']}")
+        logging.info("Анализ завершен успешно!")
+        
+    except KeyboardInterrupt:
+        logging.info("Анализ прерван пользователем")
         sys.exit(1)
-
+    except Exception as e:
+        logging.error(f"Критическая ошибка при анализе: {str(e)}", exc_info=True)
+        sys.exit(1)
 
 if __name__ == "__main__":
     main()
