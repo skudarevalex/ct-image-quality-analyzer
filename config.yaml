@@ -1,0 +1,108 @@
+# Конфигурация для CT Image Quality Analysis
+
+# Настройки анализа
+analysis:
+  # Диапазон срезов для анализа (по умолчанию: все)
+  slice_range: null  # [start, end] или null для всех срезов
+  
+  # Размер пикселя по умолчанию (мм)
+  default_pixel_size: 0.6836
+  
+  # Размеры очагов для расчета d' (мм)
+  lesion_sizes: [3, 5, 10]
+  
+  # Контрасты очагов для расчета d' (HU)
+  lesion_contrasts: [25, 50, 100]
+
+# ROI настройки (координаты по умолчанию)
+roi:
+  # ROI для сигнала [x, y, width, height]
+  signal: [100, 100, 20, 20]
+  
+  # ROI для фона [x, y, width, height]
+  background: [150, 100, 20, 20]
+  
+  # ROI для структурных метрик [x, y, width, height]  
+  metrics: [50, 50, 150, 150]
+  
+  # ROI для края (MTF) [x, y, width, height]
+  edge: [200, 100, 30, 30]
+  
+  # ROI для проволоки (MTF) [x, y, width, height]
+  wire: [200, 100, 30, 30]
+
+# Алгоритмы реконструкции
+algorithms:
+  reference: "iDose4_L4"  # Референсный алгоритм
+  test_algorithms:
+    - "FBP"
+    - "iDose4_L4"
+    - "iDose4_L7"
+    - "PI_Smoother"
+    - "PI_Smooth"
+    - "PI_Standard"
+    - "PI_Sharp"
+    - "PI_Sharper"
+
+# Дозы облучения (проценты от референсной дозы)
+doses:
+  reference: 100
+  test_doses: [20, 30, 50, 70, 100]
+
+# Настройки визуализации
+visualization:
+  # Цветовая схема для алгоритмов
+  color_scheme:
+    FBP: "#FF6B6B"
+    iDose4_L4: "#4ECDC4"
+    iDose4_L7: "#45B7D1"
+    PI_Smoother: "#96CEB4"
+    PI_Smooth: "#FFEAA7"
+    PI_Standard: "#DDA0DD"
+    PI_Sharp: "#FFB347"
+    PI_Sharper: "#F06292"
+  
+  # Размер фигур
+  figure_size: [12, 8]
+  
+  # DPI для сохранения
+  dpi: 300
+
+# Пороговые значения для оценки качества
+thresholds:
+  # Минимальные значения для "хорошего" качества
+  noise_threshold: 30.0  # HU
+  cnr_threshold: 3.0
+  snr_threshold: 10.0
+  ssim_threshold: 0.8
+  
+  # Максимальные значения для "плохого" качества
+  rmse_threshold: 50.0
+
+# Настройки для статистического анализа
+statistics:
+  confidence_level: 0.95
+  significance_level: 0.05
+  
+  # Количество bootstrap итераций
+  bootstrap_iterations: 1000
+
+# Настройки экспорта
+export:
+  # Формат CSV файлов
+  csv_separator: ","
+  decimal_separator: "."
+  
+  # Формат изображений
+  image_format: "png"
+  
+  # Компрессия для PNG
+  png_compression: 6
+
+# Логирование
+logging:
+  level: "INFO"  # DEBUG, INFO, WARNING, ERROR
+  format: "%(asctime)s - %(name)s - %(levelname)s - %(message)s"
+  
+  # Файл логов (null для вывода только в консоль)
+  log_file: "ct_analysis.log"
