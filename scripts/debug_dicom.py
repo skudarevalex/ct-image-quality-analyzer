@@ -1,3 +1,5 @@
+# Полный исправленный scripts/debug_dicom.py
+
 #!/usr/bin/env python3
 """
 Скрипт отладки для анализа DICOM файлов фантома Philips
@@ -13,15 +15,17 @@ from scipy import ndimage
 import argparse
 
 # Добавляем путь к модулям проекта
-sys.path.append(str(Path(__file__).parent.parent / "src"))
+project_root = Path(__file__).parent.parent
+sys.path.insert(0, str(project_root))
 
 try:
-    from data.loaders import DicomLoader
+    from src.data.loaders import DicomLoader
 except ImportError:
     print("Ошибка импорта модулей. Убедитесь, что проект установлен: pip install -e .")
+    print("Попробуйте: pip install -e .")
     sys.exit(1)
 
-def analyze_phantom_structure(image_path, output_dir="debug_output"):
+def analyze_phantom_structure(image_path, output_dir="data/debug"):
     """
     Анализирует структуру фантома Philips и предлагает оптимальные ROI координаты
     """
@@ -238,30 +242,45 @@ def analyze_inserts(image, pixel_size):
         print(f"Вода: {water_mean:.1f} ± {water_std:.1f} HU")
 
 def main():
-    parser = argparse.ArgumentParser(description="Анализ DICOM файлов фантома Philips")
-    parser.add_argument("--input", "-i", required=True, 
-                       help="Путь к DICOM файлу или папке с файлами")
-    parser.add_argument("--output", "-o", default="debug_output",
-                       help="Папка для сохранения результатов анализа")
+    """
+    Основная функция с автоматическим поиском файлов
+    """
+    # Определяем корневую директорию проекта
+    project_root = Path(__file__).parent.parent
     
-    args = parser.parse_args()
+    # Автоматический поиск референсного изображения
+    reference_dir = project_root / "data" / "raw" / "phantoms" / "reference"
     
-    input_path = Path(args.input)
+    if not reference_dir.exists():
+        print(f"Директория не найдена: {reference_dir}")
+        print("Создайте структуру папок согласно инструкции:")
+        print("  data/raw/phantoms/reference/ - для референсных изображений")
+        print("  data/raw/phantoms/test/ - для тестовых изображений")
+        return
     
-    if input_path.is_file():
-        # Анализ одного файла
-        analyze_phantom_structure(str(input_path), args.output)
-    elif input_path.is_dir():
-        # Анализ первого DICOM файла в папке
-        dicom_files = list(input_path.glob("*.dcm")) + list(input_path.glob("*.DCM"))
-        if dicom_files:
-            print(f"Найдено {len(dicom_files)} DICOM файлов")
-            print(f"Анализируется первый файл: {dicom_files[0]}")
-            analyze_phantom_structure(str(dicom_files[0]), args.output)
-        else:
-            print("DICOM файлы не найдены в указанной папке")
+    # Поиск первого DICOM файла
+    dicom_files = list(reference_dir.rglob("*.dcm")) + list(reference_dir.rglob("*.DCM"))
+    
+    if not dicom_files:
+        print("DICOM файлы не найдены в reference директории")
+        print(f"Поместите DICOM файлы в: {reference_dir}")
+        return
+    
+    print(f"Найдено {len(dicom_files)} DICOM файлов")
+    print(f"Анализируется: {dicom_files[0]}")
+    
+    # Создание output директории
+    output_dir = project_root / "data" / "debug"
+    
+    # Анализ первого файла
+    result = analyze_phantom_structure(str(dicom_files[0]), str(output_dir))
+    
+    if result:
+        print(f"\n✅ Анализ завершен успешно!")
+        print(f"Результаты сохранены в: {output_dir}")
+        print("\nИспользуйте предложенные координаты ROI при запуске основного анализа.")
     else:
-        print(f"Путь не найден: {input_path}")
+        print(f"\n❌ Анализ завершился с ошибками.")
 
 if __name__ == "__main__":
     main()

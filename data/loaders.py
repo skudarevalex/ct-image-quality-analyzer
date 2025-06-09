@@ -9,6 +9,7 @@ import logging
 from pathlib import Path
 from typing import Optional, Tuple, List, Dict, Union
 import warnings
+import os
 
 # Подавляем предупреждения pydicom о неподдерживаемых тегах
 warnings.filterwarnings("ignore", category=UserWarning, module="pydicom")
@@ -388,3 +389,115 @@ class DicomLoader:
             
         except Exception as e:
             return {'error': f'Error reading DICOM: {str(e)}'}
+
+
+# Функции для обратной совместимости
+def read_dicom_series(directory, slice_range=None):
+    """
+    Читает серию DICOM файлов из указанной директории.
+    
+    Args:
+        directory: Директория с DICOM файлами
+        slice_range: Диапазон срезов для чтения (None = все срезы)
+    
+    Returns:
+        Трехмерный массив изображений и метаданные
+    """
+    dicom_files = [f for f in os.listdir(directory) if f.endswith('.dcm')]
+    dicom_files.sort()
+    
+    if slice_range:
+        dicom_files = dicom_files[slice_range[0]:slice_range[1]]
+    
+    # Чтение первого файла для получения размеров
+    first_slice = pydicom.dcmread(os.path.join(directory, dicom_files[0]))
+    image_shape = (len(dicom_files), first_slice.Rows, first_slice.Columns)
+    
+    # Создание 3D массива для хранения изображений
+    image_array = np.zeros(image_shape, dtype=np.float32)
+    
+    # Чтение всех файлов
+    for i, filename in enumerate(dicom_files):
+        dataset = pydicom.dcmread(os.path.join(directory, filename))
+        image_array[i, :, :] = dataset.pixel_array.astype(np.float32)
+        
+        # Конвертация в HU, если доступны необходимые теги
+        if hasattr(dataset, 'RescaleSlope') and hasattr(dataset, 'RescaleIntercept'):
+            image_array[i, :, :] = image_array[i, :, :] * dataset.RescaleSlope + dataset.RescaleIntercept
+    
+    return image_array, first_slice
+
+
+def extract_roi(image, roi_coords):
+    """
+    Извлекает область интереса из изображения.
+    
+    Args:
+        image: Изображение
+        roi_coords: Координаты ROI в формате (x, y, width, height)
+    
+    Returns:
+        Вырезанная область интереса
+    """
+    x, y, w, h = roi_coords
+    return image[y:y+h, x:x+w]
+
+
+def parse_roi_coords(roi_string):
+    """
+    Преобразует строку координат ROI в кортеж чисел.
+    
+    Args:
+        roi_string: Строка в формате "x,y,width,height"
+    
+    Returns:
+        Кортеж (x, y, width, height)
+    """
+    if not roi_string:
+        return None
+    
+    coords = [int(x) for x in roi_string.split(',')]
+    if len(coords) != 4:
+        raise ValueError("ROI должен содержать 4 значения: x, y, width, height")
+    
+    return tuple(coords)
+
+
+# Функция для загрузки данных в новом формате
+def load_data(file_path):
+    """
+    Загружает данные метрик из CSV-файла для визуализации
+    
+    Args:
+        file_path: Путь к CSV-файлу с результатами
+    
+    Returns:
+        DataFrame с данными
+    """
+    import pandas as pd
+    
+    df = pd.read_csv(file_path)
+    
+    # Если есть колонки 'algorithm' и 'dose_percent', переименовываем их
+    if 'algorithm' in df.columns and 'Algorithm' not in df.columns:
+        df['Algorithm'] = df['algorithm']
+    if 'dose_percent' in df.columns and 'Dose' not in df.columns:
+        df['Dose'] = df['dose_percent']
+    
+    # Если нет колонок Algorithm и Dose, пытаемся извлечь из file_path
+    if 'Algorithm' not in df.columns or 'Dose' not in df.columns:
+        if 'file_path' in df.columns:
+            # Пытаемся извлечь из пути файла
+            df[['Dose_str', 'Algorithm']] = df['file_path'].str.extract(r'Dose(\d+)pct_(.+?)/')
+            if 'Dose_str' in df.columns:
+                df['Dose'] = pd.to_numeric(df['Dose_str'], errors='coerce')
+    
+    return df
+
+
+def get_series_info(directory):
+    """
+    Получает информацию о серии DICOM файлов
+    """
+    loader = DicomLoader()
+    return loader.get_series_info(directory)
